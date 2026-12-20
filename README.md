@@ -10,7 +10,7 @@
 
 ## Запуск
 
-Запустите `blitz-explorer.exe` (готовая сборка — `dist\blitz-explorer.exe`).
+Скачайте готовый `blitz-explorer.exe` со страницы [Releases](https://github.com/dor0O/blitz-explorer/releases/latest) и запустите — Rust ставить не нужно.
 Папки игры находятся сами:
 
 - основные файлы — `C:\Program Files (x86)\Steam\steamapps\common\World of Tanks Blitz\Data`;
