@@ -8,7 +8,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Офлайн-просмотрщик файлов World of Tanks Blitz (только чтение и экспорт)"
 license = "MIT"
-authors = ["Wif0"]
+authors = ["dor0O"]
 default-run = "blitz-explorer"
 
 [dependencies]
