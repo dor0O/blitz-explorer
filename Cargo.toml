@@ -1,0 +1,32 @@
+[workspace]
+members = ["crates/blitz-formats"]
+resolver = "2"
+
+[package]
+name = "blitz-explorer"
+version = "0.1.0"
+edition = "2021"
+description = "Офлайн-просмотрщик файлов World of Tanks Blitz (только чтение и экспорт)"
+license = "MIT"
+authors = ["Wif0"]
+default-run = "blitz-explorer"
+
+[dependencies]
+blitz-formats = { path = "crates/blitz-formats" }
+crc32fast = "1.5.6"
+eframe = { version = "0.38.1", features = ["wgpu"] }
+lz4_flex = "0.14.2"
+rfd = "0.18.0"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "unwind"

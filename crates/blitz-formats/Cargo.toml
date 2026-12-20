@@ -1,0 +1,17 @@
+[package]
+name = "blitz-formats"
+version = "0.1.0"
+edition = "2021"
+description = "Разбор форматов WoT Blitz: DVPL, KeyedArchive, SC2/SCG, DDS/PVR, Wwise"
+
+[dependencies]
+crc32fast = "1.5.6"
+flate2 = "1.1.11"
+half = "2.7.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "tga", "webp", "bmp"] }
+lewton = "0.10.2"
+lz4 = "1.28.1"
+lz4_flex = "0.14.2"
+texture2ddecoder = "0.1.2"
+thiserror = "2.0.21"
+ww2ogg = "0.1.0"

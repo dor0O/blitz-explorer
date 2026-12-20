@@ -1,0 +1,30 @@
+# Сборка
+/target/
+# Готовый exe выкладывается в Releases, не в репозиторий
+/dist/
+
+# Файлы игры и всё, что из них получено, в репозиторий не попадают
+*.dvpl
+*.sc2
+*.scg
+*.dds
+*.pvr
+*.webp
+*.bnk
+*.pck
+*.wem
+*.ka
+*.lka
+*.anim
+*.heightmap
+*.wotreplay
+# Выгрузки из файлов игры
+*.glb
+*.gltf
+*.obj
+*.mtl
+*.wav
+*.ogg
+/out/
+/export/
+/test-output/
