@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use blitz_formats::{dump, dvpl, picture, texture, util, vfs};
 
+use crate::settings::Settings;
+
 pub fn arg_val<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(|s| s.as_str())
 }
@@ -32,22 +34,7 @@ pub fn positional(args: &[String], flags_with_value: &[&str]) -> Vec<String> {
 
 /// Папки игры, куда нельзя писать: Data, packs и папка установки игры.
 pub fn protected_dirs() -> Vec<PathBuf> {
-    let (data, packs) = vfs::default_roots();
-    let mut v = Vec::new();
-    if let Some(d) = data {
-        if let Some(p) = d.parent() {
-            v.push(p.to_path_buf());
-        }
-        v.push(d);
-    }
-    if let Some(p) = packs {
-        if let Some(pp) = p.parent() {
-            v.push(pp.to_path_buf());
-        }
-        v.push(p);
-    }
-    v.push(PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\World of Tanks Blitz"));
-    v
+    Settings::load().protected_dirs()
 }
 
 pub fn check_writable(target: &Path) -> Result<(), String> {
@@ -58,7 +45,7 @@ pub fn check_writable(target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_out(target: &Path, bytes: &[u8]) -> Result<(), String> {
+pub fn write_out(target: &Path, bytes: &[u8]) -> Result<(), String> {
     check_writable(target)?;
     if let Some(p) = target.parent() {
         std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -95,7 +82,7 @@ pub fn cmd_dump(args: &[String]) -> Result<(), String> {
 }
 
 /// Имя выходного файла: если цель — существующая папка, кладём туда под именем без .dvpl.
-fn out_path(target: &Path, src: &Path, strip_dvpl: bool, add_dvpl: bool) -> PathBuf {
+pub fn out_path(target: &Path, src: &Path, strip_dvpl: bool, add_dvpl: bool) -> PathBuf {
     let name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let name = if strip_dvpl { dvpl::strip_dvpl_suffix(&name).unwrap_or(&name).to_string() } else { name };
     let name = if add_dvpl { format!("{name}.dvpl") } else { name };
@@ -106,22 +93,34 @@ fn out_path(target: &Path, src: &Path, strip_dvpl: bool, add_dvpl: bool) -> Path
     }
 }
 
+/// Прочитать файл, сняв DVPL. Битый DVPL — ошибка: сырые байты под именем распакованного файла
+/// только запутают.
+pub fn read_unpacked(path: &Path) -> Result<vfs::Loaded, String> {
+    let l = read(path)?;
+    match l.error {
+        Some(e) => Err(format!("{}: {e}", path.display())),
+        None => Ok(l),
+    }
+}
+
 pub fn cmd_unpack(args: &[String]) -> Result<(), String> {
     let pos = positional(args, &[]);
     let (Some(src), Some(dst)) = (pos.first(), pos.get(1)) else {
-        return Err("использование: unpack <файл.dvpl> <папка|файл>".into());
+        return Err("использование: unpack <файл.dvpl|папка> <куда>".into());
     };
-    let src = Path::new(src);
-    let l = read(src)?;
-    if let Some(e) = &l.error {
-        eprintln!("⚠ {e}");
+    let (src, dst) = (Path::new(src), Path::new(dst));
+    if src.is_dir() {
+        return convert_dir(src, dst, &unpacked_name, &|p, _| {
+            let l = read_unpacked(p)?;
+            let warnings = l.dvpl.map(|i| i.warnings).unwrap_or_default();
+            Ok((l.data, warnings))
+        });
     }
-    if let Some(i) = &l.dvpl {
-        for w in &i.warnings {
-            eprintln!("⚠ {w}");
-        }
+    let l = read_unpacked(src)?;
+    for w in l.dvpl.iter().flat_map(|i| &i.warnings) {
+        eprintln!("⚠ {w}");
     }
-    let target = out_path(Path::new(dst), src, true, false);
+    let target = out_path(dst, src, true, false);
     write_out(&target, &l.data)?;
     println!("{} → {} ({})", src.display(), target.display(), util::human_size(l.data.len() as u64));
     Ok(())
@@ -130,51 +129,103 @@ pub fn cmd_unpack(args: &[String]) -> Result<(), String> {
 pub fn cmd_pack(args: &[String]) -> Result<(), String> {
     let pos = positional(args, &["--level"]);
     let (Some(src), Some(dst)) = (pos.first(), pos.get(1)) else {
-        return Err("использование: pack <файл> <папка|файл.dvpl> [--level 1..12] [--none]".into());
+        return Err("использование: pack <файл|папка> <куда> [--level 1..12] [--none]".into());
     };
-    let src = Path::new(src);
-    let data = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let (src, dst) = (Path::new(src), Path::new(dst));
     let level = arg_val(args, "--level").and_then(|s| s.parse().ok()).unwrap_or(blitz_formats::lz4hc::DEFAULT_LEVEL);
     let comp = if has_flag(args, "--none") { dvpl::Compression::None } else { dvpl::Compression::Lz4Hc };
-    let packed = dvpl::encode_with_level(&data, comp, level).map_err(|e| e.to_string())?;
-    let target = out_path(Path::new(dst), src, false, true);
+    let encode = |data: &[u8]| dvpl::encode_with_level(data, comp, level).map_err(|e| e.to_string());
+    let load = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    if src.is_dir() {
+        // Уже упакованное и описание мода переносятся как есть.
+        return convert_dir(src, dst, &packed_name, &|p, rel| {
+            let data = load(p)?;
+            let ready = dvpl::has_footer(&data) || rel == crate::mods::MANIFEST;
+            Ok((if ready { data } else { encode(&data)? }, Vec::new()))
+        });
+    }
+    let data = load(src)?;
+    if dvpl::has_footer(&data) {
+        return Err(format!("{} уже упакован в DVPL", src.display()));
+    }
+    let packed = encode(&data)?;
+    let target = out_path(dst, src, false, true);
     write_out(&target, &packed)?;
     let f = dvpl::parse_footer(&packed).map_err(|e| e.to_string())?;
     println!("{} → {} ({} → {}, {})", src.display(), target.display(), util::human_size(data.len() as u64), util::human_size(packed.len() as u64), f.compression.name());
     Ok(())
 }
 
-pub fn cmd_unpack_dir(args: &[String]) -> Result<(), String> {
-    let pos = positional(args, &[]);
-    let (Some(src), Some(dst)) = (pos.first(), pos.get(1)) else {
-        return Err("использование: unpack-dir <папка> <папка_назначения>".into());
-    };
-    let (src, dst) = (Path::new(src), Path::new(dst));
+fn unpacked_name(rel: &str) -> String {
+    dvpl::strip_dvpl_suffix(rel).unwrap_or(rel).to_string()
+}
+
+fn packed_name(rel: &str) -> String {
+    if rel == crate::mods::MANIFEST || dvpl::strip_dvpl_suffix(rel).is_some() {
+        rel.to_string()
+    } else {
+        format!("{rel}.dvpl")
+    }
+}
+
+type Converted = Result<(Vec<u8>, Vec<String>), String>;
+
+/// Переложить папку в другую, меняя имена и содержимое. Исходная папка только читается.
+fn convert_dir(src: &Path, dst: &Path, rename: &dyn Fn(&str) -> String, convert: &(dyn Fn(&Path, &str) -> Converted + Sync)) -> Result<(), String> {
     check_writable(dst)?;
-    let mut files = Vec::new();
-    collect_files(src, "", &mut files);
-    let total = files.len();
-    let done = std::sync::atomic::AtomicUsize::new(0);
-    let errors = std::sync::Mutex::new(Vec::new());
-    crate::jobs::par_for_each(files, |p| {
-        let rel = p.strip_prefix(src).unwrap_or(&p).to_path_buf();
-        let rel_s = rel.to_string_lossy().to_string();
-        let rel_out = dvpl::strip_dvpl_suffix(&rel_s).unwrap_or(&rel_s).to_string();
-        let r = read(&p).and_then(|l| write_out(&dst.join(&rel_out), &l.data));
-        if let Err(e) = r {
-            errors.lock().unwrap().push(e);
+    if vfs::is_inside_any(dst, [src].into_iter()) {
+        return Err("папка назначения не должна лежать внутри исходной — выберите отдельную".into());
+    }
+    let mut found = Vec::new();
+    collect_files(src, "", &mut found);
+    let mut errors = Vec::new();
+    // Два исходника с одним итогом («a.yaml» и «a.yaml.dvpl»): какой верный, решает человек.
+    let mut targets: std::collections::BTreeMap<String, Vec<(PathBuf, String, String)>> = Default::default();
+    for p in found {
+        let rel = p.strip_prefix(src).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+        let name = rename(&rel);
+        targets.entry(name.to_lowercase()).or_default().push((p, rel, name));
+    }
+    let mut jobs = Vec::new();
+    for mut same in targets.into_values() {
+        if same.len() > 1 {
+            let names: Vec<_> = same.iter().map(|s| s.1.as_str()).collect();
+            errors.push(format!("пропущено, оставьте что-то одно: {}", names.join(" и ")));
+        } else {
+            jobs.extend(same.pop());
         }
+    }
+    let total = jobs.len();
+    if total == 0 && errors.is_empty() {
+        return Err(format!("в папке {} нет файлов", src.display()));
+    }
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let results = crate::jobs::par_map(jobs, |(p, rel, name)| {
+        let r = convert(&p, &rel).and_then(|(data, warnings)| write_out(&dst.join(&name), &data).map(|_| warnings));
         let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if n % 500 == 0 || n == total {
+        if n % 500 == 0 && n < total {
             eprintln!("{n}/{total}");
         }
+        r.map(|w| w.into_iter().map(|w| format!("{rel}: {w}")).collect::<Vec<_>>())
     });
-    let errors = errors.into_inner().unwrap();
+    let mut good = 0;
+    for r in results {
+        match r {
+            Ok(warnings) => {
+                good += 1;
+                warnings.iter().for_each(|w| eprintln!("⚠ {w}"));
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    println!("Готово файлов: {good} → {}", dst.display());
+    if errors.is_empty() {
+        return Ok(());
+    }
     for e in errors.iter().take(20) {
         eprintln!("⚠ {e}");
     }
-    println!("Готово: {} файлов, ошибок {}", total, errors.len());
-    Ok(())
+    Err(format!("не обработано файлов: {}", errors.len()))
 }
 
 pub fn collect_files(root: &Path, suffix: &str, out: &mut Vec<PathBuf>) {
@@ -303,7 +354,7 @@ pub fn cmd_export_model(args: &[String]) -> Result<(), String> {
     }
     check_writable(dst)?;
     let l = read(src)?;
-    let resolver = crate::render3d::disk_resolver_for(src);
+    let resolver = crate::scene3d::disk_resolver_for(src);
     let config: usize = arg_val(args, "--config").and_then(|s| s.parse().ok()).unwrap_or(0);
     let lod: i32 = arg_val(args, "--lod").and_then(|s| s.parse().ok()).unwrap_or(0);
     let all = has_flag(args, "--all");
@@ -312,7 +363,7 @@ pub fn cmd_export_model(args: &[String]) -> Result<(), String> {
     let m = &scene.model;
     let vis = if all { vec![true; m.nodes.len()] } else { crate::scene3d::default_scene_visibility(&scene) };
     let state_vis = if all { None } else { scene.initial_state_vis() };
-    let (opaque, blended) = crate::render3d::visible_parts(m, &vis, state_vis.as_deref(), lod, 0, all);
+    let (opaque, blended) = crate::scene3d::visible_parts(m, &vis, state_vis.as_deref(), lod, 0, all);
     let parts: Vec<usize> = opaque.into_iter().chain(blended).collect();
     if let Some(d) = dst.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
@@ -331,7 +382,7 @@ pub fn cmd_scene_info(args: &[String]) -> Result<(), String> {
     let src = pos.first().ok_or("использование: scene-info <файл.sc2> [--node имя]")?;
     let src = Path::new(src);
     let l = read(src)?;
-    let resolver = crate::render3d::disk_resolver_for(src);
+    let resolver = crate::scene3d::disk_resolver_for(src);
     let scene = crate::scene3d::load_scene(&src.to_string_lossy(), &l.data, &resolver, &|_| {}, 0)?;
     let (m, sc) = (&scene.model, &scene.scenario);
     println!("Сценарий: {}", crate::scene3d::bare_name(&src.to_string_lossy()));
@@ -455,6 +506,10 @@ pub fn cmd_scene_info(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// В сборке без окна нет видеокарты, а значит и 3D.
+#[cfg(not(feature = "gui"))]
+pub const NO_3D: &str = "в сборке без окна (--no-default-features) нет отрисовки 3D; модель можно выгрузить командой export-model";
+
 /// render для картинок; для .sc2 — через 3D-движок.
 pub fn cmd_render(args: &[String]) -> Result<(), String> {
     let pos = positional(
@@ -482,11 +537,65 @@ pub fn cmd_render(args: &[String]) -> Result<(), String> {
         }
         dump::Kind::Image => picture::decode_image(&l.data, &vfs::ext_of(&name)).map_err(|e| e.to_string())?.0,
         dump::Kind::Heightmap => picture::parse_heightmap(&l.data).map_err(|e| e.to_string())?.to_image(),
+        #[cfg(feature = "gui")]
         dump::Kind::Sc2 => crate::render3d::render_scene_cli(src, &l.data, args)?,
+        #[cfg(not(feature = "gui"))]
+        dump::Kind::Sc2 => return Err(NO_3D.into()),
         other => return Err(format!("render не умеет тип «{}»", other.label())),
     };
     let png = img.to_png()?;
     write_out(dst, &png)?;
     println!("{} → {} ({}×{})", src.display(), dst.display(), img.width, img.height);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&Path]) -> Vec<String> {
+        v.iter().map(|p| p.to_string_lossy().to_string()).collect()
+    }
+
+    #[test]
+    fn pack_and_unpack_folders() {
+        let dir = std::env::temp_dir().join(format!("blitz-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let put = |rel: &str, b: &[u8]| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b).unwrap();
+        };
+        let long = "строка настроек\n".repeat(500);
+        put("src/UI/a.yaml", long.as_bytes());
+        put("src/UI/пустой.txt", b"");
+        put("src/mod.json", b"{}");
+        let ready = dvpl::encode(b"ready", dvpl::Compression::None).unwrap();
+        put("src/3d/b.sc2.dvpl", &ready);
+
+        cmd_pack(&args(&[&dir.join("src"), &dir.join("packed")])).unwrap();
+        let packed = std::fs::read(dir.join("packed/UI/a.yaml.dvpl")).unwrap();
+        assert_eq!(dvpl::parse_footer(&packed).unwrap().compression, dvpl::Compression::Lz4Hc);
+        assert_eq!(std::fs::read(dir.join("packed/3d/b.sc2.dvpl")).unwrap(), ready, "упакованное не упаковывается второй раз");
+        assert_eq!(std::fs::read(dir.join("packed/mod.json")).unwrap(), b"{}");
+
+        cmd_unpack(&args(&[&dir.join("packed"), &dir.join("out")])).unwrap();
+        assert_eq!(std::fs::read(dir.join("out/UI/a.yaml")).unwrap(), long.as_bytes());
+        assert_eq!(std::fs::read(dir.join("out/UI/пустой.txt")).unwrap(), b"");
+        assert_eq!(std::fs::read(dir.join("out/3d/b.sc2")).unwrap(), b"ready");
+
+        // Рядом лежат a.yaml и a.yaml.dvpl: выбирать за человека нельзя, остальное обрабатывается.
+        put("src/UI/a.yaml.dvpl", &ready);
+        assert!(cmd_unpack(&args(&[&dir.join("src"), &dir.join("out2")])).is_err());
+        assert!(!dir.join("out2/UI/a.yaml").exists() && dir.join("out2/3d/b.sc2").exists());
+        // Назначение внутри исходной папки, повторная упаковка и битый файл — отказ.
+        assert!(cmd_pack(&args(&[&dir.join("src"), &dir.join("src/out")])).unwrap_err().contains("внутри исходной"));
+        assert!(cmd_pack(&args(&[&dir.join("src/3d/b.sc2.dvpl"), &dir.join("x.dvpl")])).unwrap_err().contains("уже упакован"));
+        let mut broken = packed.clone();
+        broken.truncate(60);
+        put("bad.yaml.dvpl", &broken);
+        assert!(cmd_unpack(&args(&[&dir.join("bad.yaml.dvpl"), &dir.join("bad.yaml")])).is_err());
+        assert!(!dir.join("bad.yaml").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

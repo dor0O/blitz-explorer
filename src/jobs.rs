@@ -1,6 +1,7 @@
 //! Фоновые задачи: пул потоков для пакетной обработки и одиночные задачи для интерфейса.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
+#[cfg(feature = "gui")]
 use std::sync::mpsc;
 
 pub fn threads() -> usize {
@@ -50,11 +51,13 @@ pub fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 }
 
 /// Одиночная фоновая задача для интерфейса.
+#[cfg(feature = "gui")]
 pub struct Job<T> {
     rx: mpsc::Receiver<Result<T, String>>,
     pub label: String,
 }
 
+#[cfg(feature = "gui")]
 impl<T: Send + 'static> Job<T> {
     pub fn spawn(label: impl Into<String>, ctx: &eframe::egui::Context, f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();

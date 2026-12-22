@@ -1,4 +1,6 @@
-//! Небольшой разборщик JSON (без зависимостей): для проверки .glb и SoundbanksInfo.json.
+//! Небольшой JSON (без зависимостей): .glb, SoundbanksInfo.json, описания модов.
+
+use std::fmt::Write as _;
 
 #[derive(Debug, Clone)]
 pub enum Json {
@@ -41,6 +43,67 @@ impl Json {
     pub fn floats(&self, k: &str) -> Option<Vec<f32>> {
         let a = self.get(k)?.arr();
         a.iter().map(|x| x.num().map(|n| n as f32)).collect()
+    }
+}
+
+/// Строка JSON в кавычках.
+pub fn json_str(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(o, "\\u{:04x}", c as u32);
+            }
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+impl Json {
+    fn line(&self) -> String {
+        let join = |v: Vec<String>| v.join(", ");
+        match self {
+            Json::Null => "null".into(),
+            Json::Bool(b) => b.to_string(),
+            Json::Num(n) if n.is_finite() => n.to_string(),
+            Json::Num(_) => "null".into(),
+            Json::Str(s) => json_str(s),
+            Json::Arr(v) => format!("[{}]", join(v.iter().map(|x| x.line()).collect())),
+            Json::Obj(v) => format!("{{{}}}", join(v.iter().map(|(k, x)| format!("{}: {}", json_str(k), x.line())).collect())),
+        }
+    }
+
+    /// Текст с отступами; короткие вложенные списки и объекты — в одну строку.
+    pub fn to_text(&self) -> String {
+        fn put(j: &Json, depth: usize, o: &mut String) {
+            let (open, close, items): (char, char, Vec<(String, &Json)>) = match j {
+                Json::Arr(v) if !v.is_empty() => ('[', ']', v.iter().map(|x| (String::new(), x)).collect()),
+                Json::Obj(v) if !v.is_empty() => ('{', '}', v.iter().map(|(k, x)| (format!("{}: ", json_str(k)), x)).collect()),
+                _ => return o.push_str(&j.line()),
+            };
+            let line = if depth > 0 { j.line() } else { String::new() };
+            if depth > 0 && line.chars().count() <= 200 {
+                return o.push_str(&line);
+            }
+            o.push(open);
+            for (i, (key, x)) in items.into_iter().enumerate() {
+                let _ = write!(o, "{}\n{}{key}", if i > 0 { "," } else { "" }, "  ".repeat(depth + 1));
+                put(x, depth + 1, o);
+            }
+            let _ = write!(o, "\n{}{close}", "  ".repeat(depth));
+        }
+        let mut o = String::new();
+        put(self, 0, &mut o);
+        o.push('\n');
+        o
     }
 }
 
@@ -199,6 +262,16 @@ pub fn parse(s: &[u8]) -> Result<Json, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_what_it_reads() {
+        let src = "{\"имя\": \"Мод \\\"1\\\"\\n\", \"n\": [1, 2.5, null, true], \"пусто\": {}, \"files\": [".to_string() + &vec!["{\"path\": \"3d/Maps/очень/длинный/путь.sc2.dvpl\", \"size\": 24746909}"; 5].join(", ") + "]}";
+        let j = parse(src.as_bytes()).unwrap();
+        let text = j.to_text();
+        assert_eq!(format!("{:?}", parse(text.as_bytes()).unwrap()), format!("{j:?}"));
+        assert!(text.contains("\n    {\"path\": \"3d/Maps"), "{text}");
+        assert!(text.contains("\n  \"n\": [1, 2.5, null, true],\n"), "{text}");
+    }
 
     #[test]
     fn parses_nested_values_and_utf8() {

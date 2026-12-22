@@ -1,4 +1,5 @@
-//! Настройки программы: %APPDATA%\BlitzExplorer\settings.txt (ключ=значение).
+//! Настройки программы — общие для окна и консоли (ключ=значение):
+//! %APPDATA%\BlitzExplorer\settings.txt, в Linux — ~/.config/BlitzExplorer/settings.txt.
 
 use std::path::PathBuf;
 
@@ -13,7 +14,15 @@ pub struct Settings {
 }
 
 fn file() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("BlitzExplorer").join("settings.txt"))
+    let base = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("APPDATA")?)
+    } else {
+        match std::env::var_os("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
+            Some(x) => PathBuf::from(x),
+            None => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
+        }
+    };
+    Some(base.join("BlitzExplorer").join("settings.txt"))
 }
 
 impl Settings {
@@ -59,6 +68,22 @@ impl Settings {
             self.fly_level()
         );
         let _ = std::fs::write(f, text);
+    }
+
+    /// Папки, куда нельзя писать: Data, packs и папки игры над ними (найденные и выбранные).
+    pub fn protected_dirs(&self) -> Vec<PathBuf> {
+        let (data, packs) = blitz_formats::vfs::default_roots();
+        let mut v = Vec::new();
+        for (p, name) in [(&data, "data"), (&self.data_dir, "data"), (&packs, "packs"), (&self.packs_dir, "packs")] {
+            let Some(p) = p else { continue };
+            // Папка над Data и packs — тоже папка игры. Но если выбрана папка с другим именем
+            // (например, копия в «Загрузках»), соседние с ней папки не запрещаем.
+            if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name)) {
+                v.extend(p.parent().map(|x| x.to_path_buf()));
+            }
+            v.push(p.clone());
+        }
+        v
     }
 
     /// Скорость полёта в 3D: 1–9, по умолчанию 5.

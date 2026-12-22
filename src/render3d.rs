@@ -1125,39 +1125,6 @@ impl Camera {
     }
 }
 
-/// Какие части рисовать: непрозрачные (по материалу) и полупрозрачные отдельно.
-/// `state_vis` — видимость от состояний переключателей (см. `play::Player::vis`):
-/// выключенные состояния скрыты, включённые во время игры показываются, даже если
-/// в файле они скрыты (обломки). «Скрытые в файле» (`show_hidden`) показывают всё.
-pub fn visible_parts(model: &Model, node_vis: &[bool], state_vis: Option<&[i8]>, lod: i32, switch: i32, show_hidden: bool) -> (Vec<usize>, Vec<usize>) {
-    let n = model.nodes.len();
-    let mut eff = vec![true; n];
-    let mut reveal = vec![false; n];
-    for i in 0..n {
-        let own = node_vis.get(i).copied().unwrap_or(true);
-        let sv = state_vis.and_then(|s| s.get(i)).copied().unwrap_or(0);
-        let (pe, pr) = model.nodes[i].parent.filter(|&p| p < i).map(|p| (eff[p], reveal[p])).unwrap_or((true, false));
-        eff[i] = own && pe && (sv >= 0 || show_hidden);
-        reveal[i] = pr || sv > 0;
-    }
-    let mut opaque = Vec::new();
-    let mut blended = Vec::new();
-    for (i, p) in model.parts.iter().enumerate() {
-        let service = model.materials[p.material].service;
-        let hidden = (p.hidden_in_file && !reveal[p.node]) || service;
-        if !eff[p.node] || (hidden && !show_hidden) || !model.part_active(p, lod, switch) {
-            continue;
-        }
-        if model.materials[p.material].alpha_blend {
-            blended.push(i);
-        } else {
-            opaque.push(i);
-        }
-    }
-    opaque.sort_by_key(|&i| (model.parts[i].material, model.parts[i].mesh));
-    (opaque, blended)
-}
-
 /// Полупрозрачные — от дальних к ближним.
 pub fn sort_back_to_front(model: &Model, parts: &mut [usize], eye: [f32; 3]) {
     let key = |pi: usize| {
@@ -1232,23 +1199,6 @@ pub fn normal_lines(batch: &mut LineBatch, model: &Model, parts: &[usize], len: 
     true
 }
 
-/// Папки для поиска файлов сцены без окна: сначала packs (они перекрывают Data), потом рядом с файлом.
-pub fn disk_resolver_for(path: &Path) -> scene3d::ChainResolver {
-    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    let mut chain: Vec<Box<dyn scene3d::Resolver>> = Vec::new();
-    let (data, packs) = blitz_formats::vfs::default_roots();
-    if let (Some(data), Some(packs)) = (data, packs) {
-        let low = |p: &Path| p.to_string_lossy().to_lowercase().replace('/', "\\");
-        let (d, f) = (low(&data), low(&dir));
-        if let Some(rest) = f.strip_prefix(&d) {
-            let rel = rest.trim_start_matches('\\');
-            chain.push(Box::new(scene3d::DiskResolver { dir: packs.join(rel) }));
-        }
-    }
-    chain.push(Box::new(scene3d::DiskResolver { dir }));
-    scene3d::ChainResolver(chain)
-}
-
 fn arg_f32(args: &[String], name: &str) -> Option<f32> {
     let i = args.iter().position(|a| a == name)?;
     args.get(i + 1)?.parse().ok()
@@ -1265,7 +1215,7 @@ pub fn render_scene_cli(path: &Path, data: &[u8], args: &[String]) -> Result<Rgb
         .and_then(|s| s.split_once('x'))
         .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
         .unwrap_or((1600u32, 1000u32));
-    let resolver = disk_resolver_for(path);
+    let resolver = scene3d::disk_resolver_for(path);
     let name = path.to_string_lossy().to_string();
     let config = arg_f32(args, "--config").map(|x| x.max(0.0) as usize).unwrap_or(0);
     let scene = scene3d::load_scene(&name, data, &resolver, &|_| {}, config)?;
@@ -1285,7 +1235,7 @@ pub fn render_loaded_cli(scene: &LoadedScene, name: &str, (w, h): (u32, u32), ar
     let vis = if has("--all") { vec![true; model.nodes.len()] } else { scene3d::default_scene_visibility(scene) };
     let mut player = Player::new(model, &scene.scenario);
     let state_vis = |p: &Player| if has("--all") || scene.scenario.is_empty() { None } else { Some(p.vis.clone()) };
-    let (mut opaque, mut blended) = visible_parts(model, &vis, state_vis(&player).as_deref(), lod, 0, has("--all"));
+    let (mut opaque, mut blended) = scene3d::visible_parts(model, &vis, state_vis(&player).as_deref(), lod, 0, has("--all"));
     let mut mask = vec![false; model.parts.len()];
     for &i in opaque.iter().chain(&blended) {
         mask[i] = true;
@@ -1412,7 +1362,7 @@ pub fn render_loaded_cli(scene: &LoadedScene, name: &str, (w, h): (u32, u32), ar
             }
             if player.vis_dirty {
                 player.vis_dirty = false;
-                (opaque, blended) = visible_parts(model, &vis, state_vis(&player).as_deref(), lod, 0, has("--all"));
+                (opaque, blended) = scene3d::visible_parts(model, &vis, state_vis(&player).as_deref(), lod, 0, has("--all"));
             }
             if player.time >= end - 1e-4 {
                 break;
@@ -1420,7 +1370,7 @@ pub fn render_loaded_cli(scene: &LoadedScene, name: &str, (w, h): (u32, u32), ar
             player.update(step.min(end - player.time), model, sc);
         }
         if player.vis_dirty {
-            (opaque, blended) = visible_parts(model, &vis, state_vis(&player).as_deref(), lod, 0, has("--all"));
+            (opaque, blended) = scene3d::visible_parts(model, &vis, state_vis(&player).as_deref(), lod, 0, has("--all"));
         }
         let changed = player.take_changed();
         gpu.set_node_worlds(&r, model, &player.world, &changed);

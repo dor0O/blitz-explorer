@@ -1,21 +1,30 @@
-//! Blitz Explorer — просмотрщик файлов World of Tanks Blitz (только чтение).
+//! Blitz Explorer — просмотрщик файлов World of Tanks Blitz и менеджер модов.
 //!
-//! Без аргументов (или с путём к файлу) открывается окно. Консольные команды:
-//! dump, render, scene-info, export-model, unpack, unpack-dir, pack, verify-repack, extract-sounds.
+//! Без аргументов (или с путём к файлу) открывается окно; список консольных команд — в HELP.
+//! Окно и 3D включает возможность `gui` (по умолчанию). Без неё собирается только консоль.
+
+// То, чем пользуется одно лишь окно, в консольной сборке остаётся без дела.
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 mod cli;
 mod dev;
 mod gltf_check;
+#[cfg(feature = "gui")]
 mod gui;
 mod jobs;
+mod modcheck;
+mod modding;
+mod mods;
+#[cfg(feature = "gui")]
 mod render3d;
 mod scene3d;
+mod settings;
 mod sound_out;
 mod sounds;
 #[cfg(test)]
 mod real_files_tests;
 
-const HELP: &str = "Blitz Explorer — просмотрщик файлов World of Tanks Blitz (только чтение)
+const HELP: &str = "Blitz Explorer — просмотрщик файлов World of Tanks Blitz и менеджер модов
 
 Запуск окна:
   blitz-explorer [файл]
@@ -38,15 +47,30 @@ const HELP: &str = "Blitz Explorer — просмотрщик файлов World
         выгрузить модель в glTF или OBJ (+ MTL и текстуры PNG)
   glb-check <файл.glb> [out.png]
         проверить .glb (структура, индексы, min/max); с out.png — ещё и отрисовать
-  unpack <файл.dvpl> <папка|файл>         распаковать DVPL
-  unpack-dir <папка> <папка_назначения>   распаковать всю папку
-  pack <файл> <папка|файл.dvpl> [--level 1..12] [--none]   упаковать в DVPL (LZ4HC)
+  unpack <файл.dvpl|папка> <куда>         распаковать DVPL — один файл или всю папку
+  pack <файл|папка> <куда> [--level 1..12] [--none]   упаковать в DVPL (LZ4HC, как в игре)
   verify-repack <файл.dvpl|папка> [--limit N]   проверить: распаковка → упаковка → сравнение байтов
   extract-sounds <файл.bnk|.pck|.wem> <папка> [--format wem|ogg|wav]   выгрузить звуки
 
-Запись в папки игры (Data, packs) запрещена.";
+Моддинг:
+  diff <мод> <оригинал> [--max N]
+        чем файл или папка мода отличаются от оригинала: YAML, XML, KeyedArchive и сцены — по ключам
+        (+ добавлено, - убрано, ~ изменено), картинки — размер, формат, мипы
+  texture-import <картинка.png> <оригинал.dds> <out.dds>
+        вставить картинку в текстуру: сжатие (BC1–BC7), размер и мипы — как у оригинала
+  check-mods [--files] [--deep]
+        найти в Data и packs файлы не от разработчиков, разложить по модам, отметить битые и устаревшие;
+        --files — перечислить все, --deep — сверить содержимое каждого файла игры (долго)
+  mod list
+  mod install <папка с mod.json> [--dry-run] [--force]
+  mod uninstall <имя|номер>
+        менеджер модов; --dry-run — только проверить, --force — ставить мод от другой большой версии игры
+  check-mods и mod понимают --packs <папка> и --data <папка>, если игра лежит не там, где обычно
 
-#[cfg(windows)]
+Программа только читает файлы игры. Единственное исключение — mod install и mod uninstall: они меняют
+папку packs, сохраняя копии заменённых файлов. В папку Data программа не пишет никогда.";
+
+#[cfg(all(windows, feature = "gui"))]
 fn detach_own_console() {
     // Если консоль создана только для нас (запуск двойным щелчком) — закрыть её.
     extern "system" {
@@ -61,8 +85,23 @@ fn detach_own_console() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), feature = "gui"))]
 fn detach_own_console() {}
+
+#[cfg(feature = "gui")]
+fn open_window(file: &str) -> Result<(), String> {
+    detach_own_console();
+    gui::run((!file.is_empty()).then(|| std::path::PathBuf::from(file)))
+}
+
+#[cfg(not(feature = "gui"))]
+fn open_window(file: &str) -> Result<(), String> {
+    if file.is_empty() {
+        println!("{HELP}");
+        return Ok(());
+    }
+    Err(format!("неизвестная команда «{file}». Эта сборка без окна; список команд: blitz-explorer help"))
+}
 
 fn main() {
     // Обрыв канала вывода (например, «| more») — не ошибка.
@@ -84,10 +123,13 @@ fn main() {
     let r = match cmd {
         "dump" => cli::cmd_dump(rest),
         "render" => cli::cmd_render(rest),
-        "unpack" => cli::cmd_unpack(rest),
-        "unpack-dir" => cli::cmd_unpack_dir(rest),
+        "unpack" | "unpack-dir" => cli::cmd_unpack(rest),
         "pack" => cli::cmd_pack(rest),
         "verify-repack" => cli::cmd_verify_repack(rest),
+        "diff" => modding::cmd_diff(rest),
+        "texture-import" => modding::cmd_texture_import(rest),
+        "check-mods" => modding::cmd_check_mods(rest),
+        "mod" => modding::cmd_mod(rest),
         "extract-sounds" => cli::cmd_extract_sounds(rest),
         "export-model" => cli::cmd_export_model(rest),
         "scene-info" => cli::cmd_scene_info(rest),
@@ -115,9 +157,7 @@ fn main() {
             if !cmd.is_empty() && cmd.starts_with('-') {
                 Err(format!("неизвестный ключ «{cmd}»\n\n{HELP}"))
             } else {
-                detach_own_console();
-                let file = (!cmd.is_empty()).then(|| std::path::PathBuf::from(cmd));
-                gui::run(file)
+                open_window(cmd)
             }
         }
     };

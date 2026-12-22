@@ -445,7 +445,7 @@ pub fn survey_anim(args: &[String]) -> Result<(), String> {
         let Ok(f) = sc2::parse(&read_any(&p)) else { return out };
         let scene = sc2::Scene::from_file(&f);
         let sc = Scenario::from_scene(&scene);
-        let res = crate::render3d::disk_resolver_for(&p);
+        let res = crate::scene3d::disk_resolver_for(&p);
         let mut seen = std::collections::BTreeSet::new();
         for (i, e) in sc.entities.iter().enumerate() {
             let (Some(m), Some(sk)) = (&e.motion, &e.skeleton) else {
@@ -658,7 +658,7 @@ pub fn scene_parts(args: &[String]) -> Result<(), String> {
     let data = read_any(path);
     let f = sc2::parse(&data).map_err(|e| e.to_string())?;
     let scene = sc2::Scene::from_file(&f);
-    let res = crate::render3d::disk_resolver_for(path);
+    let res = crate::scene3d::disk_resolver_for(path);
     let stem = crate::scene3d::bare_name(&path.to_string_lossy());
     let stem = stem.trim_end_matches(".sc2");
     use crate::scene3d::Resolver;
@@ -711,7 +711,7 @@ pub fn terrain_fit(args: &[String]) -> Result<(), String> {
     let data = read_any(path);
     let f = sc2::parse(&data).map_err(|e| e.to_string())?;
     let scene = sc2::Scene::from_file(&f);
-    let res = crate::render3d::disk_resolver_for(path);
+    let res = crate::scene3d::disk_resolver_for(path);
     use crate::scene3d::Resolver;
     let stem = crate::scene3d::bare_name(&path.to_string_lossy());
     let scg = res.load(&format!("{}.scg", stem.trim_end_matches(".sc2")), false).and_then(|(_, b)| scg::parse(&b).ok());

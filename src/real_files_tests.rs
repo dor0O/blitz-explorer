@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use blitz_formats::dump::{self, Kind};
-use blitz_formats::{dvpl, ka, picture, sc2, scg, sprite, texture, vfs};
+use blitz_formats::{dvpl, ka, official, picture, sc2, scg, sprite, texture, vfs};
 
 use crate::cli::collect_files;
 
@@ -100,7 +100,7 @@ fn tank_scenes_build_with_textures_and_skins() {
         }
         let l = vfs::load(&p).unwrap();
         assert!(sc2::is_sc2(&l.data));
-        let res = crate::render3d::disk_resolver_for(&p);
+        let res = crate::scene3d::disk_resolver_for(&p);
         let s = crate::scene3d::load_scene(&p.to_string_lossy(), &l.data, &res, &|_| {}, 0).unwrap();
         let m = &s.model;
         assert!(m.nodes.len() > 10, "{rel}: узлов {}", m.nodes.len());
@@ -108,7 +108,7 @@ fn tank_scenes_build_with_textures_and_skins() {
         assert!(s.textures.iter().flatten().count() >= 1, "{rel}: нет текстур: {:?}", s.texture_notes);
         assert!(s.config_names.len() >= min_configs, "{rel}: раскрасок {:?}", s.config_names);
         let vis = crate::scene3d::default_node_visibility(m, s.config);
-        let (opaque, blended) = crate::render3d::visible_parts(m, &vis, s.initial_state_vis().as_deref(), 0, 0, false);
+        let (opaque, blended) = crate::scene3d::visible_parts(m, &vis, s.initial_state_vis().as_deref(), 0, 0, false);
         assert!(!opaque.is_empty() || !blended.is_empty(), "{rel}: ничего не видно по умолчанию");
         // Вспомогательные HP_* скрыты по умолчанию.
         for (i, n) in m.nodes.iter().enumerate() {
@@ -225,7 +225,7 @@ fn load_map(data: &Path, name: &str) -> Option<crate::scene3d::LoadedScene> {
         return None;
     }
     let l = vfs::load(&p).unwrap();
-    let res = crate::render3d::disk_resolver_for(&p);
+    let res = crate::scene3d::disk_resolver_for(&p);
     Some(crate::scene3d::load_scene(&p.to_string_lossy(), &l.data, &res, &|_| {}, 0).unwrap_or_else(|e| panic!("{name}: {e}")))
 }
 
@@ -324,7 +324,7 @@ fn medvedkovo_barn_breaks_and_fir_falls() {
     assert_eq!((p.state[barn], p.vis[whole], p.vis[debris]), (1, -1, 1));
     // Обломки видны, хотя в файле скрыты; целого сарая больше нет.
     let vis = crate::scene3d::default_scene_visibility(&s);
-    let (o, b) = crate::render3d::visible_parts(m, &vis, Some(&p.vis), 0, 0, false);
+    let (o, b) = crate::scene3d::visible_parts(m, &vis, Some(&p.vis), 0, 0, false);
     let shown = |root: usize| o.iter().chain(&b).any(|&pi| {
         let mut cur = Some(m.parts[pi].node);
         while let Some(c) = cur {
@@ -510,4 +510,79 @@ fn speedtree_leaves_are_billboards() {
         assert!(!md.billboard_spheres().is_empty());
     }
     assert!(leaves >= 5, "групп с листьями: {leaves}");
+}
+
+/// Проверка модов на самих файлах игры: они должны быть почти без тревог. Совсем без них не бывает —
+/// в официальных файлах остались ссылки на картинки прошедших событий.
+#[test]
+fn official_files_raise_no_alarms() {
+    use crate::modcheck::{problems_of, Names};
+    let data = need_game!();
+    let Ok(steam) = official::read_steam_list(&data) else {
+        eprintln!("списка файлов Steam нет — тест пропущен");
+        return;
+    };
+    let mut files = Vec::new();
+    for root in [Some(data.clone()), packs_dir()].into_iter().flatten() {
+        let mut v = Vec::new();
+        collect_files(&root, "", &mut v);
+        files.extend(v.into_iter().map(|p| (p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"), p)));
+    }
+    let listed = packs_dir().and_then(|p| official::read_pack_list(&p).ok()).map(|l| l.0).unwrap_or_default();
+    let names = Names::new(files.iter().map(|f| official::key(&f.0)).chain(listed.into_keys()));
+    let own: Vec<_> = files
+        .into_iter()
+        .filter(|(rel, p)| matches!(vfs::ext_of(rel).as_str(), "yaml" | "xml" | "txt" | "json" | "ka") && steam.get(&rel.to_lowercase()).is_some_and(|s| std::fs::metadata(p).is_ok_and(|m| m.len() == s.size)))
+        .collect();
+    let total = own.len();
+    let bad: Vec<String> = crate::jobs::par_map(own, |(rel, p)| {
+        let l = vfs::load(&p).unwrap();
+        problems_of(&rel, &l, &names, None).into_iter().map(|x| format!("{rel}: {x}")).collect::<Vec<_>>()
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    println!("проверено {total}, тревог {}", bad.len());
+    assert!(bad.iter().all(|b| b.contains("ссылка на несуществующий")), "{bad:?}");
+    assert!(bad.len() * 100 < total * 3, "тревог {} на {total} файлов: {bad:?}", bad.len());
+}
+
+/// Выгрузить текстуру игры в картинку и вставить обратно: заголовок и размер файла прежние,
+/// а каждый мип выглядит так же.
+#[test]
+fn texture_import_on_real_files() {
+    let data = need_game!();
+    let mut files = sample(&data.join("3d"), ".dds.dvpl", 260, 60);
+    files.extend(sample(&data.join("Gfx"), ".pvr.dvpl", 1, 3));
+    let results = crate::jobs::par_map(files, |p| {
+        let raw = vfs::load(&p).unwrap().data;
+        let info = texture::parse(&raw).unwrap();
+        if info.faces != 1 || info.depth > 1 {
+            return None;
+        }
+        let show = |d: &[u8], s: &texture::Surface| picture::decode_surface(d, &info, s).unwrap();
+        let top = show(&raw, info.surfaces.iter().find(|s| s.mip == 0).unwrap());
+        let r = blitz_formats::bcn::import(&raw, &top).unwrap();
+        assert_eq!((r.data.len(), &r.data[..info.data_offset]), (raw.len(), &raw[..info.data_offset]), "{}", p.display());
+        let mips: Vec<f64> = info
+            .surfaces
+            .iter()
+            .map(|s| {
+                let (a, b) = (show(&raw, s), show(&r.data, s));
+                let e: f64 = a.pixels.iter().zip(&b.pixels).map(|(x, y)| (*x as f64 - *y as f64).powi(2)).sum::<f64>() / a.pixels.len() as f64;
+                if e == 0.0 { 99.0 } else { 10.0 * (65025.0 / e).log10() }
+            })
+            .collect();
+        Some((p, info.format.name(), mips, r.notes))
+    });
+    let results: Vec<_> = results.into_iter().flatten().collect();
+    assert!(results.len() > 20);
+    for (p, format, mips, notes) in &results {
+        println!("{format:14} {:?} {} {notes:?}", mips.iter().map(|m| m.round() as i32).collect::<Vec<_>>(), p.file_name().unwrap().to_string_lossy());
+        // Верхний мип — та же картинка, сжатая второй раз; у остальных игра могла считать уменьшение иначе.
+        assert!(mips[0] > 34.0, "{}: {mips:?}", p.display());
+    }
+    let mut second: Vec<f64> = results.iter().filter_map(|r| r.2.get(1).copied()).collect();
+    second.sort_by(f64::total_cmp);
+    assert!(second[second.len() / 2] > 28.0, "мипы: {second:?}");
 }

@@ -7,7 +7,7 @@ pub mod hex_view;
 pub mod image_view;
 pub mod ka_view;
 pub mod model_view;
-pub mod settings;
+pub mod mods_view;
 pub mod text_view;
 pub mod tree;
 
@@ -22,7 +22,7 @@ use eframe::egui::{self, Color32};
 
 use crate::jobs::Job;
 use doc::{Document, Loc, View};
-use settings::Settings;
+use crate::settings::Settings;
 use tree::{TreeAction, TreeState};
 
 /// Общие ресурсы для просмотрщиков.
@@ -57,13 +57,7 @@ impl Shared {
 
     /// Папки, куда писать нельзя: Data, packs и папки игры над ними.
     pub fn protected(&self) -> Vec<PathBuf> {
-        let mut v = crate::cli::protected_dirs();
-        for p in [&self.settings.data_dir, &self.settings.packs_dir].into_iter().flatten() {
-            v.push(p.clone());
-            if let Some(pp) = p.parent() {
-                v.push(pp.to_path_buf());
-            }
-        }
+        let mut v = self.settings.protected_dirs();
         if let Some(vfs) = &self.vfs {
             v.extend(vfs.roots.iter().map(|r| r.path.clone()));
         }
@@ -135,6 +129,8 @@ struct Busy {
     job: Job<String>,
     done: Arc<AtomicUsize>,
     total: usize,
+    /// Установка или удаление мода: после неё файлы игры другие.
+    mods: bool,
 }
 
 struct SettingsDialog {
@@ -153,6 +149,7 @@ pub struct App {
     settings_dialog: Option<SettingsDialog>,
     show_help: bool,
     show_about: bool,
+    mods: mods_view::ModsView,
     pending_open: Option<PathBuf>,
     history: Vec<Loc>,
     autoshot: Option<AutoShot>,
@@ -359,6 +356,7 @@ impl App {
             settings_dialog: None,
             show_help: false,
             show_about: false,
+            mods: Default::default(),
             pending_open: file,
             history: Vec::new(),
             autoshot: AutoShot::from_env(),
@@ -379,6 +377,11 @@ impl App {
             a.opened = true;
             if let Some(s) = &a.search {
                 self.tree.search = s.clone();
+            }
+            // BLITZ_MODS: открыть менеджер модов и проверить мод из этой папки.
+            if let Some(dir) = std::env::var_os("BLITZ_MODS") {
+                self.mods.open = true;
+                self.mods.choose(ctx, PathBuf::from(dir));
             }
             if let (Some(o), Some(vfs)) = (a.open.clone(), self.shared.vfs.clone()) {
                 match vfs.find(&o) {
@@ -487,7 +490,11 @@ impl App {
                             v.only_packs
                         ));
                         self.tree.set_vfs(v.clone());
-                        self.shared.vfs = Some(v);
+                        // О неподходящих модах напоминаем один раз, при запуске.
+                        let first = self.shared.vfs.replace(v).is_none();
+                        if let Some(w) = self.mods.refresh(&self.shared.settings).filter(|_| first) {
+                            self.shared.error(w);
+                        }
                         if let Some(p) = self.pending_open.take() {
                             self.open_path(ctx, p);
                         }
@@ -525,10 +532,15 @@ impl App {
         }
         if let Some(b) = &mut self.busy {
             if let Some(r) = b.job.poll() {
+                let mods = b.mods;
                 self.busy = None;
                 match r {
                     Ok(msg) => self.shared.info(msg),
                     Err(e) => self.shared.error(e),
+                }
+                if mods {
+                    self.mods.refresh(&self.shared.settings);
+                    self.scan = start_scan(ctx, &self.shared.settings);
                 }
             }
         }
@@ -615,7 +627,7 @@ impl App {
                 Err(format!("Распаковано с ошибками ({} из {total}). Первая: {}", errors.len(), errors[0]))
             }
         });
-        self.busy = Some(Busy { job, done, total });
+        self.busy = Some(Busy { job, done, total, mods: false });
     }
 
     fn pack_files(&mut self, ctx: &egui::Context, folder_mode: bool) {
@@ -669,7 +681,21 @@ impl App {
                 Err(format!("Упаковано с ошибками ({} из {total}). Первая: {}", errors.len(), errors[0]))
             }
         });
-        self.busy = Some(Busy { job, done, total });
+        self.busy = Some(Busy { job, done, total, mods: false });
+    }
+
+    /// Менеджер модов. Единственное место окна, откуда меняется папка игры (packs).
+    fn mods_window(&mut self, ctx: &egui::Context) {
+        use mods_view::Action;
+        let Some(action) = self.mods.show(ctx, &mut self.shared, self.busy.is_some()) else { return };
+        let done = Arc::new(AtomicUsize::new(0));
+        let d2 = done.clone();
+        let step = move |n: usize| d2.store(n, Ordering::Relaxed);
+        let (total, job) = match action {
+            Action::Install(game, plan, consent) => (plan.files.len(), Job::spawn("Установка мода", ctx, move || crate::mods::install(&game, &plan, consent, &step))),
+            Action::Uninstall(m) => (m.files.len(), Job::spawn("Удаление мода", ctx, move || crate::mods::uninstall(&m, &step))),
+        };
+        self.busy = Some(Busy { job, done, total, mods: true });
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -742,6 +768,12 @@ impl App {
                     self.pack_files(&ctx, true);
                 }
             });
+            if ui.button("Моды").on_hover_text("Менеджер модов: установить из папки, удалить с возвратом прежних файлов").clicked() {
+                self.mods.open = !self.mods.open;
+                if self.mods.open && self.busy.is_none() {
+                    self.mods.refresh(&self.shared.settings);
+                }
+            }
             ui.menu_button("Вид", |ui| {
                 ui.checkbox(&mut self.show_props, "Панель свойств");
             });
@@ -790,7 +822,7 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(egui::RichText::new("Только чтение").color(Color32::from_rgb(120, 190, 120)))
-                    .on_hover_text("Файлы игры открываются только на чтение. Запись — только в выбранные вами папки вне игры.");
+                    .on_hover_text("Файлы игры открываются только на чтение. Меняет их лишь кнопка «Установить мод» в менеджере модов — с копиями и возвратом.");
             });
         });
     }
@@ -910,6 +942,8 @@ impl App {
                 ui.label("Пробел — слушать / остановить. ↑ и ↓ — соседний звук. Двойной щелчок по строке — слушать. Синие строки — звуки, у которых в банке только начало: они берутся целиком из .pck рядом.");
                 ui.heading("Атласы (спрайты .txt)");
                 ui.label("Щелчок по рамке или по строке списка — выбрать кадр, двойной щелчок по строке — приблизить к нему. Колесо и перетаскивание — как у картинок.");
+                ui.heading("Моды");
+                ui.label("Мод — папка с файлами в структуре игры (3d, Gfx, UI…) и описанием mod.json. Кнопка «Моды» вверху: выберите папку, посмотрите, что изменится, и нажмите «Установить мод». Файлы ставятся в packs, заменённые сохраняются; «Удалить» возвращает всё как было.");
                 ui.heading("Текст и Hex");
                 ui.label("Enter в поле поиска — следующее совпадение.");
             });
@@ -918,7 +952,7 @@ impl App {
             egui::Window::new("О программе").open(&mut self.show_about).collapsible(false).show(ctx, |ui| {
                 ui.heading("Blitz Explorer");
                 ui.label(format!("Версия {}", env!("CARGO_PKG_VERSION")));
-                ui.label("Просмотрщик файлов World of Tanks Blitz. Только чтение: файлы игры не изменяются, к процессу игры программа не обращается, в сеть не ходит.");
+                ui.label("Просмотрщик файлов World of Tanks Blitz и менеджер модов. Файлы игры только читаются; меняет их лишь установка мода — в папке packs, с копиями и возвратом. К процессу игры программа не обращается, в сеть не ходит.");
             });
         }
     }
@@ -1002,6 +1036,7 @@ impl eframe::App for App {
         }
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
         self.dialogs(&ctx);
+        self.mods_window(&ctx);
         self.toasts(&ctx);
         // Подсказка при перетаскивании файла в окно.
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {

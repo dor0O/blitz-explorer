@@ -59,6 +59,19 @@ impl Resolver for ChainResolver {
     }
 }
 
+/// Папки для поиска файлов сцены без окна: сначала packs (они перекрывают Data), потом рядом с файлом.
+pub fn disk_resolver_for(path: &Path) -> ChainResolver {
+    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let mut chain: Vec<Box<dyn Resolver>> = Vec::new();
+    if let (Some(data), Some(packs)) = vfs::default_roots() {
+        if let Some(rel) = vfs::relative_to(&dir, &data) {
+            chain.push(Box::new(DiskResolver { dir: packs.join(rel) }));
+        }
+    }
+    chain.push(Box::new(DiskResolver { dir }));
+    ChainResolver(chain)
+}
+
 /// Текстура для видеокарты: RGBA8, полная цепочка мипов.
 pub struct TexImage {
     pub width: u32,
@@ -659,4 +672,37 @@ pub fn pick_hit(m: &Model, parts: &[usize], o: [f32; 3], d: [f32; 3], play: Opti
         }
     }
     best_part.map(|p| (p, best))
+}
+
+/// Какие части рисовать: непрозрачные (по материалу) и полупрозрачные отдельно.
+/// `state_vis` — видимость от состояний переключателей (см. `play::Player::vis`):
+/// выключенные состояния скрыты, включённые во время игры показываются, даже если
+/// в файле они скрыты (обломки). «Скрытые в файле» (`show_hidden`) показывают всё.
+pub fn visible_parts(model: &Model, node_vis: &[bool], state_vis: Option<&[i8]>, lod: i32, switch: i32, show_hidden: bool) -> (Vec<usize>, Vec<usize>) {
+    let n = model.nodes.len();
+    let mut eff = vec![true; n];
+    let mut reveal = vec![false; n];
+    for i in 0..n {
+        let own = node_vis.get(i).copied().unwrap_or(true);
+        let sv = state_vis.and_then(|s| s.get(i)).copied().unwrap_or(0);
+        let (pe, pr) = model.nodes[i].parent.filter(|&p| p < i).map(|p| (eff[p], reveal[p])).unwrap_or((true, false));
+        eff[i] = own && pe && (sv >= 0 || show_hidden);
+        reveal[i] = pr || sv > 0;
+    }
+    let mut opaque = Vec::new();
+    let mut blended = Vec::new();
+    for (i, p) in model.parts.iter().enumerate() {
+        let service = model.materials[p.material].service;
+        let hidden = (p.hidden_in_file && !reveal[p.node]) || service;
+        if !eff[p.node] || (hidden && !show_hidden) || !model.part_active(p, lod, switch) {
+            continue;
+        }
+        if model.materials[p.material].alpha_blend {
+            blended.push(i);
+        } else {
+            opaque.push(i);
+        }
+    }
+    opaque.sort_by_key(|&i| (model.parts[i].material, model.parts[i].mesh));
+    (opaque, blended)
 }

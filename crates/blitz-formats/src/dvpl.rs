@@ -92,8 +92,12 @@ impl DvplInfo {
     pub fn sizes_ok(&self) -> bool {
         self.body_size == self.footer.compressed_size as u64 && self.unpacked_size == self.footer.original_size as u64
     }
+    /// Содержимое цело: контрольная сумма и размеры сходятся (упаковка может быть и необычной).
+    pub fn intact(&self) -> bool {
+        self.crc_ok() && self.sizes_ok()
+    }
     pub fn all_ok(&self) -> bool {
-        self.crc_ok() && self.sizes_ok() && self.warnings.is_empty()
+        self.intact() && self.warnings.is_empty()
     }
 }
 
@@ -425,17 +429,23 @@ pub fn read_prefix(path: &std::path::Path, limit: usize) -> std::io::Result<(Vec
 
 /// Имя без суффикса ".dvpl" (регистр не важен).
 pub fn strip_dvpl_suffix(name: &str) -> Option<&str> {
-    let n = name.len();
-    if n > 5 && name[n - 5..].eq_ignore_ascii_case(".dvpl") {
-        Some(&name[..n - 5])
-    } else {
-        None
-    }
+    // Через get: в русском имени пятый байт с конца может прийтись на середину буквы.
+    let at = name.len().checked_sub(5).filter(|&at| at > 0)?;
+    name.get(at..).filter(|s| s.eq_ignore_ascii_case(".dvpl")).map(|_| &name[..at])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suffix_of_any_name() {
+        assert_eq!(strip_dvpl_suffix("UI/a.yaml.DVPL"), Some("UI/a.yaml"));
+        assert_eq!(strip_dvpl_suffix("танк.dvpl"), Some("танк"));
+        for name in ["пустой.txt", "й", "", ".dvpl", "мод.жы"] {
+            assert_eq!(strip_dvpl_suffix(name), None, "{name}");
+        }
+    }
 
     #[test]
     fn roundtrip_all_kinds() {
@@ -451,6 +461,18 @@ mod tests {
             assert!(info.all_ok(), "{:?}", info.warnings);
             assert_eq!(out, data);
         }
+    }
+
+    #[test]
+    fn block_lz4_from_mods_is_whole_but_unusual() {
+        let data = "строка мода\n".repeat(300).into_bytes();
+        let mut file = crate::testdata::block_dvpl(&data, 1000);
+        let (out, info) = decode(&file).unwrap();
+        assert_eq!(out, data);
+        assert!(info.intact() && !info.all_ok() && info.warnings.len() == 1, "{:?}", info.warnings);
+        let at = file.len() - 30;
+        file[at] ^= 1;
+        assert!(!decode(&file).is_ok_and(|r| r.1.intact()), "порча видна");
     }
 
     #[test]

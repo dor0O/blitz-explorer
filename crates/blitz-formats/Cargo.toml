@@ -1,10 +1,15 @@
 [package]
 name = "blitz-formats"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Разбор форматов WoT Blitz: DVPL, KeyedArchive, SC2/SCG, DDS/PVR, Wwise"
 
+[features]
+# Генераторы искусственных файлов — для тестов самой программы.
+test-files = []
+
 [dependencies]
+block_compression = { version = "0.11.0", default-features = false, features = ["bc15", "bc6h", "bc7"] }
 crc32fast = "1.5.6"
 flate2 = "1.1.11"
 half = "2.7.1"
@@ -12,6 +17,9 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 lewton = "0.10.2"
 lz4 = "1.28.1"
 lz4_flex = "0.14.2"
+roxmltree = "0.21.3"
+sha1_smol = "1.0.1"
 texture2ddecoder = "0.1.2"
 thiserror = "2.0.21"
 ww2ogg = "0.1.0"
+yaml-rust2 = { version = "0.13.2", default-features = false }

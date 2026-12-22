@@ -75,7 +75,7 @@ impl RgbaImage {
                 }
                 let i = (y as usize * w as usize + x as usize) * 4;
                 for c in 0..4 {
-                    out.pixels[i + c] = (acc[c] / 4) as u8;
+                    out.pixels[i + c] = ((acc[c] + 2) / 4) as u8;
                 }
             }
         }
@@ -123,6 +123,28 @@ fn f32_to_u8(f: f32) -> u8 {
 }
 
 /// Декодировать одну поверхность текстуры.
+/// BC6H. Отдельно от остальных: texture2ddecoder неверно читает блоки с 16-битными крайними
+/// цветами (а их даёт любая одноцветная область).
+fn decode_bc6h(src: &[u8], signed: bool, img: &mut RgbaImage) -> Result<()> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    if src.len() < w.div_ceil(4) * h.div_ceil(4) * 16 {
+        return Err(FormatError::invalid("не хватает данных поверхности"));
+    }
+    for (i, b) in src.chunks_exact(16).take(w.div_ceil(4) * h.div_ceil(4)).enumerate() {
+        let (bx, by) = (i % w.div_ceil(4) * 4, i / w.div_ceil(4) * 4);
+        let mut px = [half::f16::ZERO; 48];
+        block_compression::decode::decode_block_bc6h(b, &mut px, 12, signed);
+        for y in 0..4.min(h - by) {
+            for x in 0..4.min(w - bx) {
+                let o = ((by + y) * w + bx + x) * 4;
+                let c = &px[y * 12 + x * 3..];
+                img.pixels[o..o + 4].copy_from_slice(&[f16_to_u8(c[0].to_bits()), f16_to_u8(c[1].to_bits()), f16_to_u8(c[2].to_bits()), 255]);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn decode_surface(data: &[u8], info: &TextureInfo, s: &Surface) -> Result<RgbaImage> {
     let src = data
         .get(s.offset..s.offset + s.len)
@@ -136,8 +158,6 @@ pub fn decode_surface(data: &[u8], info: &TextureInfo, s: &Surface) -> Result<Rg
         Bc3 => Some(texture2ddecoder::decode_bc3),
         Bc4 | Bc4S => Some(texture2ddecoder::decode_bc4),
         Bc5 | Bc5S => Some(texture2ddecoder::decode_bc5),
-        Bc6hU => Some(texture2ddecoder::decode_bc6_unsigned),
-        Bc6hS => Some(texture2ddecoder::decode_bc6_signed),
         Bc7 => Some(texture2ddecoder::decode_bc7),
         Etc1 => Some(texture2ddecoder::decode_etc1),
         Etc2Rgb => Some(texture2ddecoder::decode_etc2_rgb),
@@ -149,6 +169,10 @@ pub fn decode_surface(data: &[u8], info: &TextureInfo, s: &Surface) -> Result<Rg
         Pvrtc4Rgb | Pvrtc4Rgba => Some(texture2ddecoder::decode_pvrtc_4bpp),
         _ => None,
     };
+    if let Bc6hU | Bc6hS = info.format {
+        decode_bc6h(src, info.format == Bc6hS, &mut img)?;
+        return Ok(img);
+    }
     if let Some(f) = compressed {
         let mut buf = vec![0u32; w * h];
         f(src, w, h, &mut buf).map_err(|e| FormatError::invalid(format!("декодер {}: {e}", info.format.name())))?;

@@ -3,6 +3,7 @@
 //! из файла и отрисовка — чтобы глазами сравнить с исходной сценой.
 
 use std::collections::HashMap;
+#[cfg(feature = "gui")]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -11,7 +12,9 @@ use blitz_formats::model::{Model, ModelMaterial, ModelNode, Part};
 use blitz_formats::sc2::{mat_mul, trs_matrix, IDENTITY};
 
 use blitz_formats::json::{parse as parse_json, Json};
-use crate::scene3d::{self, LoadedScene};
+use crate::scene3d;
+#[cfg(feature = "gui")]
+use crate::scene3d::LoadedScene;
 
 struct Glb {
     json: Json,
@@ -353,6 +356,12 @@ pub fn glb_check(args: &[String]) -> Result<(), String> {
         }
         println!("Всего ошибок: {}", errs.len());
     }
+    #[cfg(not(feature = "gui"))]
+    if pos.len() > 1 {
+        let _ = tex_of_mat;
+        return Err(crate::cli::NO_3D.into());
+    }
+    #[cfg(feature = "gui")]
     if let Some(out) = pos.get(1) {
         let notes = vec![String::new(); model.materials.len()];
         let sizes = vec![None; model.materials.len()];

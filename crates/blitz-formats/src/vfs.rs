@@ -92,7 +92,7 @@ pub fn parent_dir(path: &str) -> &str {
 pub fn normalize(path: &str) -> String {
     let mut p = path.trim().replace('\\', "/");
     for pre in ["~res:/", "~res:", "~doc:/"] {
-        if p.len() >= pre.len() && p[..pre.len()].eq_ignore_ascii_case(pre) {
+        if p.get(..pre.len()).is_some_and(|s| s.eq_ignore_ascii_case(pre)) {
             p = p[pre.len()..].to_string();
         }
     }
@@ -160,7 +160,7 @@ impl Vfs {
                         stack.push((e.path(), rel_name));
                     } else {
                         let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-                        let is_dvpl = name.len() > 5 && name[name.len() - 5..].eq_ignore_ascii_case(".dvpl");
+                        let is_dvpl = dvpl::strip_dvpl_suffix(&name).is_some();
                         let logical = if is_dvpl { rel_name[..rel_name.len() - 5].to_string() } else { rel_name };
                         found.push((logical, Source { root: ri, path: e.path(), dvpl: is_dvpl, disk_size: size }));
                         if found.len() % 2048 == 0 {
@@ -309,8 +309,10 @@ pub fn is_inside_any<'a>(p: &Path, roots: impl Iterator<Item = &'a Path>) -> boo
         let s = s.trim_start_matches(r"\\?\").trim_end_matches('\\').to_string();
         s + "\\"
     };
+    // Относительный путь отсчитывается от текущей папки, а она сама может быть внутри игры.
+    let full = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
     // Путь может ещё не существовать — проверяем ближайшего существующего предка.
-    let mut probe = p.to_path_buf();
+    let mut probe = lexical_clean(&full);
     while !probe.exists() {
         match probe.parent() {
             Some(pp) if pp != probe => probe = pp.to_path_buf(),
@@ -333,13 +335,10 @@ pub fn resolve_on_disk(base_dir: &Path, reference: &str, texture: bool) -> Optio
     let mut depth = 0;
     while let Some(d) = dir {
         for c in &cands {
-            let p = lexical_clean(&d.join(c));
-            let pd = PathBuf::from(format!("{}.dvpl", p.display()));
-            if pd.is_file() {
-                return Some(pd);
-            }
-            if p.is_file() {
-                return Some(p);
+            for name in [format!("{c}.dvpl"), c.clone()] {
+                if let Some(p) = find_ci(&d, &name).map(|p| lexical_clean(&p)).filter(|p| p.is_file()) {
+                    return Some(p);
+                }
             }
         }
         if !reference.starts_with("~res:") || depth > 8 {
@@ -369,30 +368,87 @@ pub fn lexical_clean(p: &Path) -> PathBuf {
     out
 }
 
-/// Поиск папок игры по умолчанию.
-pub fn default_roots() -> (Option<PathBuf>, Option<PathBuf>) {
-    let mut data = None;
-    let mut cands: Vec<PathBuf> = vec![PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\World of Tanks Blitz\Data")];
-    // Библиотеки Steam.
-    for vdf in [r"C:\Program Files (x86)\Steam\steamapps\libraryfolders.vdf", r"C:\Program Files\Steam\steamapps\libraryfolders.vdf"] {
-        if let Ok(t) = std::fs::read_to_string(vdf) {
-            for line in t.lines() {
-                let l = line.trim();
-                if let Some(rest) = l.strip_prefix("\"path\"") {
-                    let p = rest.trim().trim_matches('"').replace("\\\\", "\\");
-                    cands.push(PathBuf::from(p).join(r"steamapps\common\World of Tanks Blitz\Data"));
-                }
+/// Номер игры в Steam и имя её папки.
+pub const STEAM_APP_ID: &str = "444200";
+pub const STEAM_GAME_DIR: &str = "World of Tanks Blitz";
+
+/// Папки Steam на этом компьютере: сам Steam и его библиотеки на других дисках.
+pub fn steam_dirs() -> Vec<PathBuf> {
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if cfg!(windows) {
+        for var in ["ProgramFiles(x86)", "ProgramFiles"] {
+            bases.extend(std::env::var_os(var).map(|p| PathBuf::from(p).join("Steam")));
+        }
+        bases.push(PathBuf::from(r"C:\Program Files (x86)\Steam"));
+    } else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for p in [".local/share/Steam", ".steam/steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam"] {
+            bases.push(home.join(p));
+        }
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for base in bases {
+        let vdf = std::fs::read_to_string(base.join("steamapps").join("libraryfolders.vdf")).unwrap_or_default();
+        let libs = vdf.lines().filter_map(|l| l.trim().strip_prefix("\"path\"")).map(|p| PathBuf::from(p.trim().trim_matches('"').replace("\\\\", "\\")));
+        for p in std::iter::once(base.clone()).chain(libs) {
+            if p.is_dir() && !out.contains(&p) {
+                out.push(p);
             }
         }
     }
-    for c in cands {
-        if c.is_dir() {
-            data = Some(c);
-            break;
+    out
+}
+
+/// Поиск папок игры по умолчанию: (Data, packs).
+pub fn default_roots() -> (Option<PathBuf>, Option<PathBuf>) {
+    let steam = steam_dirs();
+    let data = steam.iter().map(|s| s.join("steamapps").join("common").join(STEAM_GAME_DIR).join("Data")).find(|d| d.is_dir());
+    let packs = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("wotblitz").join("packs")).filter(|p| p.is_dir())
+    } else {
+        // Proton: у каждой игры свой «диск C:».
+        let inside = "pfx/drive_c/users/steamuser/AppData/Local/wotblitz/packs";
+        steam.iter().map(|s| s.join("steamapps/compatdata").join(STEAM_APP_ID).join(inside)).find(|d| d.is_dir())
+    };
+    (data, packs)
+}
+
+/// Путь `p` относительно `root` (без учёта регистра и вида слэшей).
+pub fn relative_to(p: &Path, root: &Path) -> Option<PathBuf> {
+    let mut it = p.components();
+    for r in root.components() {
+        let c = it.next()?;
+        if c.as_os_str().to_string_lossy().to_lowercase() != r.as_os_str().to_string_lossy().to_lowercase() {
+            return None;
         }
     }
-    let packs = std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join(r"wotblitz\packs")).filter(|p| p.is_dir());
-    (data, packs)
+    Some(it.as_path().to_path_buf())
+}
+
+/// Существующий файл или папка `rel` (через «/») внутри `base` без учёта регистра.
+/// В Windows так ищет сама система, в Linux имена приходится сравнивать самим.
+pub fn find_ci(base: &Path, rel: &str) -> Option<PathBuf> {
+    let direct = base.join(rel);
+    if direct.exists() {
+        return Some(direct);
+    }
+    if cfg!(windows) {
+        return None;
+    }
+    let mut cur = base.to_path_buf();
+    for part in rel.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if part == ".." {
+            cur.pop();
+            continue;
+        }
+        let exact = cur.join(part);
+        if exact.exists() {
+            cur = exact;
+            continue;
+        }
+        let low = part.to_lowercase();
+        cur = std::fs::read_dir(&cur).ok()?.flatten().find(|e| e.file_name().to_string_lossy().to_lowercase() == low)?.path();
+    }
+    Some(cur)
 }
 
 /// Прочитать файл (только чтение) и снять DVPL, если есть.
@@ -424,6 +480,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn russian_names_do_not_break_anything() {
+        assert_eq!(normalize("Моды/../Танки\\й.txt"), "Танки/й.txt");
+        assert_eq!(normalize("~RES:/Gfx/иконка.psd"), "Gfx/иконка.psd");
+        let dir = std::env::temp_dir().join(format!("blitz-vfs-ru-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Картинки")).unwrap();
+        std::fs::write(dir.join("Картинки/пустой.txt"), b"x").unwrap();
+        std::fs::write(dir.join("Картинки/й.yaml.dvpl"), b"x").unwrap();
+        let v = Vfs::scan(vec![Root { kind: RootKind::Data, path: dir.clone() }], &|_| {});
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(v.entries.iter().map(|e| e.logical.as_str()).collect::<Vec<_>>(), ["Картинки/й.yaml", "Картинки/пустой.txt"]);
+        assert!(v.find("картинки/ПУСТОЙ.txt").is_some());
+    }
+
+    #[test]
     fn paths() {
         assert_eq!(normalize("~res:/3d/Tanks/../Maps/x.sc2"), "3d/Maps/x.sc2");
         assert_eq!(join("3d/Tanks/USSR", "images/T-34.tex"), "3d/Tanks/USSR/images/T-34.tex");
@@ -431,5 +501,18 @@ mod tests {
         assert_eq!(ext_of("Gfx/a/texture0.packed.webp.dvpl"), "webp");
         assert_eq!(ext_of("x.sc2"), "sc2");
         assert!(texture_candidates("images/Maus.tex").contains(&"images/Maus.dx11.dds".to_string()));
+        assert_eq!(relative_to(Path::new("/Game/data/3d/Maps"), Path::new("/game/Data")), Some(PathBuf::from("3d/Maps")));
+        assert_eq!(relative_to(Path::new("/other/3d"), Path::new("/game/Data")), None);
+    }
+
+    #[test]
+    fn relative_target_counts_from_current_dir() {
+        // «unpack x.dvpl out» из папки игры: относительный путь не должен обходить запрет записи.
+        let cwd = std::env::current_dir().unwrap();
+        for p in ["out", "out/new/x.yaml", "./out", "нет/../out"] {
+            assert!(is_inside_any(Path::new(p), [cwd.as_path()].into_iter()), "{p}");
+        }
+        assert!(!is_inside_any(Path::new("../рядом/x"), [cwd.as_path()].into_iter()));
+        assert!(!is_inside_any(&std::env::temp_dir().join("out"), [cwd.as_path()].into_iter()));
     }
 }

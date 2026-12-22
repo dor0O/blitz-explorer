@@ -4,28 +4,9 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use crate::json::json_str;
 use crate::model::{normal_matrix, transform_dir, transform_point, Model};
 use crate::picture::RgbaImage;
-
-fn json_str(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
-    o.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(o, "\\u{:04x}", c as u32);
-            }
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-    o
-}
 
 fn fnum(v: f32) -> String {
     if v.is_finite() {

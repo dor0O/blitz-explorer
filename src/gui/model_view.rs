@@ -465,7 +465,7 @@ impl ModelView {
     fn rebuild_lists(&mut self, m: &Model) {
         let Some(r) = self.ready.as_mut() else { return };
         let state_vis = self.play.as_ref().map(|p| p.player.vis.as_slice());
-        let (o, b) = render3d::visible_parts(m, &self.node_vis, state_vis, self.lod, self.switch, self.show_hidden);
+        let (o, b) = scene3d::visible_parts(m, &self.node_vis, state_vis, self.lod, self.switch, self.show_hidden);
         self.opaque = o;
         self.blended = b;
         self.tris = r.gpu.triangles(m, &self.opaque) + r.gpu.triangles(m, &self.blended);
